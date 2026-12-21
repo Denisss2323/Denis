@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SMC Terminal</title>
+<style>
+body{margin:0;background:#0b0e11;color:#d7dce2;font:13px ui-monospace,Menlo,Consolas,monospace}
+header{display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:8px 12px;border-bottom:1px solid #222a33}
+select,input{background:#141a21;color:#d7dce2;border:1px solid #2a333d;padding:4px;font:inherit;width:auto}
+input{width:80px}
+main{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:8px;padding:8px}
+@media(max-width:800px){main{grid-template-columns:1fr}}
+canvas{width:100%;height:520px;background:#0f1318;border:1px solid #222a33}
+section{background:#0f1318;border:1px solid #222a33;padding:8px;margin-bottom:8px}
+h3{margin:0 0 6px;font-size:11px;color:#8a96a3;text-transform:uppercase}
+.g{color:#22c58b}.r{color:#f0556a}.y{color:#e8b84a}
+td{padding:1px 8px 1px 0}
+#sig{font-size:20px;font-weight:bold}
+</style></head><body>
+<header>
+<b>SMC TERMINAL</b>
+<select id="sym"><option>BTCUSDT</option><option>ETHUSDT</option><option>SOLUSDT</option><option>XRPUSDT</option><option>BNBUSDT</option></select>
+<select id="tf"><option>5m</option><option selected>15m</option><option>1h</option><option>4h</option></select>
+Account $<input id="acct" type="number" value="1000">
+Risk %<input id="risk" type="number" value="0.5" step="0.1">
+<span id="px"></span><span id="status" class="y">loading…</span>
+</header>
+<main>
+<div>
+<canvas id="c"></canvas>
+<section><h3>Backtest: order block retest only, 2R target, 0.1% fees</h3><div id="bt"></div></section>
+</div>
+<div>
+<section><h3>Signal</h3><div id="sig">WAIT</div><div id="plan"></div><table id="why"></table></section>
+<section><h3>Open interest / flow</h3><div id="oi"></div></section>
+<section><h3>Order book (±0.5%)</h3><div id="book"></div></section>
+<section><h3>Live liquidations</h3><div id="liqs">waiting for events…</div></section>
+</div>
+</main>
+<script>
+const API='https://fapi.binance.com';
+const $=id=>document.getElementById(id);
+const fmt=v=>v>=1000?v.toFixed(1):v.toPrecision(5);
+const usd=v=>'$'+(Math.abs(v)>=1e6?(v/1e6).toFixed(2)+'M':(v/1e3).toFixed(0)+'k');
+
+/* ---------- SMC engine (one pass, no lookahead) ---------- */
+function analyse(c,k=3){
+  let trend=0,sh=null,sl=null,atr=0,trade=null;
+  const obs=[],fvgs=[],events=[],trades=[],sweeps=[];
+  for(let i=0;i<c.length;i++){
+    const b=c[i];
+    const tr=i?Math.max(b.h-b.l,Math.abs(b.h-c[i-1].c),Math.abs(b.l-c[i-1].c)):b.h-b.l;
+    atr=i<14?(atr*i+tr)/(i+1):(atr*13+tr)/14;
+    // backtest: manage open trade, stop checked first (conservative)
+    if(trade){
+      const d=trade.d;
+      const stop=d>0?b.l<=trade.stop:b.h>=trade.stop;
+      const tp=d>0?b.h>=trade.tp:b.l<=trade.tp;
+      if(stop||tp){trades.push((stop?-1:2)-trade.fee);trade=null;}
+    }
+    for(const o of obs){
+      if(o.dead||o.born>=i)continue;
+      const touch=o.d>0?b.l<=o.top:b.h>=o.bot;
+      if(!touch)continue;
+      if(!trade&&!o.used&&trend===o.d&&i>50){
+        const entry=o.d>0?Math.min(o.top,b.o):Math.max(o.bot,b.o);
+        const stop=o.d>0?o.bot-0.1*atr:o.top+0.1*atr;
+        const risk=(entry-stop)*o.d;
+        if(risk>0){
+          const fee=entry*0.001/risk;
+          if(o.d>0?b.l<=stop:b.h>=stop)trades.push(-1-fee);
+          else trade={d:o.d,stop,tp:entry+2*risk*o.d,fee};
+        }
+      }
+      o.used=true;
+    }
+    for(const o of obs) if(!o.dead&&(o.d>0?b.c<o.bot:b.c>o.top))o.dead=true;
+    for(const f of fvgs) if(!f.dead&&(f.d>0?b.l<=f.bot:b.h>=f.top))f.dead=true;
+    // confirmed swing k bars ago
+    const p=i-k;
+    if(p>=k){
+      let hi=true,lo=true;
+      for(let j=p-k;j<=i;j++){ if(j===p)continue; if(c[j].h>=c[p].h)hi=false; if(c[j].l<=c[p].l)lo=false; }
+      if(hi)sh={i:p,v:c[p].h};
+      if(lo)sl={i:p,v:c[p].l};
+    }
+    // sweeps: wick through swing, close back inside
+    if(sh&&b.h>sh.v&&b.c<sh.v)sweeps.push({i,d:-1,v:sh.v});
+    if(sl&&b.l<sl.v&&b.c>sl.v)sweeps.push({i,d:1,v:sl.v});
+    // break of structure / change of character
+    for(const d of [1,-1]){
+      const s=d>0?sh:sl;
+      if(!s||(d>0?b.c<=s.v:b.c>=s.v))continue;
+      events.push({i,from:s.i,v:s.v,d,type:trend===-d?'CHoCH':'BOS'});
+      trend=d;
+      for(let j=i-1;j>=s.i;j--){
+        if((c[j].c-c[j].o)*d<0){obs.push({d,i:j,born:i,top:c[j].h,bot:c[j].l});break;}
+      }
+      if(d>0)sh=null;else sl=null;
+    }
+    if(i>=2){
+      if(b.l>c[i-2].h)fvgs.push({d:1,i:i-1,top:b.l,bot:c[i-2].h});
+      if(b.h<c[i-2].l)fvgs.push({d:-1,i:i-1,top:c[i-2].l,bot:b.h});
+    }
+  }
+  return {trend,atr,events,sweeps,trades,obs:obs.filter(o=>!o.dead),fvgs:fvgs.filter(f=>!f.dead),sh,sl};
+}
+
+/* ---------- Estimated liquidation levels from new open interest ---------- */
+function liqModel(c,oi){
+  const levs=[[10,.35],[25,.35],[50,.2],[100,.1]],out=[];
+  const m=new Map(oi.map(x=>[x.t,x.q]));
+  const step=c.length>1?c[1].t-c[0].t:0;
+  let prev=null;
+  c.forEach((b,i)=>{
+    for(const z of out) if(z.end===null&&(z.d>0?b.l<=z.p:b.h>=z.p))z.end=i;
+    // OI stamped at the bar's close
+    const q=m.get(b.t+step);
+    if(q===undefined){prev=null;return;}
+    if(prev!==null&&q>prev){
+      const entry=(b.h+b.l+b.c)/3, size=(q-prev)*entry, buy=b.v?b.tb/b.v:.5;
+      for(const [L,w] of levs){
+        out.push({d:1,p:entry*(1-1/L+.004),s:size*w*buy,i,end:null});
+        out.push({d:-1,p:entry*(1+1/L-.004),s:size*w*(1-buy),i,end:null});
+      }
+    }
+    prev=q;
+  });
+  return out;
+}
+// biggest untouched cluster above (dir=1) or below (dir=-1)
+function cluster(liq,price,dir,width){
+  const bins=new Map();
+  for(const z of liq){
+    if(z.end!==null||(z.p-price)*dir<=0||Math.abs(z.p/price-1)>.1)continue;
+    const k=Math.round(z.p/width);bins.set(k,(bins.get(k)||0)+z.s);
+  }
+  let best=null;
+  for(const [k,s] of bins) if(!best||s>best.s)best={p:k*width,s};
+  return best;
+}
+
+/* ---------- Signal: confluence score ---------- */
+function signal(S){
+  const {a,liq,book,flow,price}=S, why=[];
+  const add=(name,v,note)=>why.push({name,v,note});
+  const d=a.trend, n=S.closed.length;
+  add('Structure',d*2,d>0?'bullish':d<0?'bearish':'none');
+  const near=o=>o.d===d&&price<=o.top+a.atr*.5&&price>=o.bot-a.atr*.5;
+  const zone=a.obs.filter(near).pop()||a.fvgs.filter(near).pop();
+  add('At OB / FVG',zone?d:0,zone?fmt(zone.bot)+'–'+fmt(zone.top):'no');
+  const sw=a.sweeps.filter(s=>s.i>=n-10).pop();
+  add('Liquidity sweep',sw?sw.d:0,sw?(sw.d>0?'lows taken':'highs taken'):'none recent');
+  const rising=flow.oiChg>0.3;
+  add('OI + price',rising?Math.sign(flow.pxChg):0,flow.oiChg.toFixed(2)+'% OI, '+flow.pxChg.toFixed(2)+'% px');
+  add('Taker flow',flow.buy>.53?1:flow.buy<.47?-1:0,(flow.buy*100).toFixed(1)+'% buy');
+  add('Book imbalance',book.imb>.2?1:book.imb<-.2?-1:0,(book.imb*100).toFixed(0)+'%');
+  const up=cluster(liq,price,1,a.atr), dn=cluster(liq,price,-1,a.atr);
+  add('Liq. magnet',up&&dn?(up.s>dn.s*1.5?1:dn.s>up.s*1.5?-1:0):0,(up?'↑'+fmt(up.p):'')+' '+(dn?'↓'+fmt(dn.p):''));
+  const score=why.reduce((t,w)=>t+w.v,0);
+  let plan=null,reason='Needs score ±4 with structure and a zone';
+  if(d&&zone&&score*d>=4){
+    const stop=d>0?zone.bot-a.atr*.25:zone.top+a.atr*.25, risk=(price-stop)*d;
+    const mag=d>0?up:dn, target=mag?mag.p:price+2*risk*d, rr=(target-price)*d/risk;
+    if(risk>0&&rr>=2)plan={d,stop,target,rr,risk};
+    else reason='Setup rejected: reward/risk below 2';
+  }
+  return {score,why,plan,reason};
+}
+
+/* ---------- UI ---------- */
+let S={candles:[],liq:[],book:{imb:0},flow:{oiChg:0,pxChg:0,buy:.5}},ws,gen=0;
+async function get(path){const r=await fetch(API+path);if(!r.ok)throw new Error('HTTP '+r.status);return r.json();}
+
+async function load(){
+  const g=gen,sym=$('sym').value,tf=$('tf').value;
+  try{
+    const [k,oi]=await Promise.all([
+      get(`/fapi/v1/klines?symbol=${sym}&interval=${tf}&limit=1500`),
+      get(`/futures/data/openInterestHist?symbol=${sym}&period=${tf}&limit=500`)]);
+    if(g!==gen)return;
+    const c=k.map(x=>({t:x[0],o:+x[1],h:+x[2],l:+x[3],c:+x[4],v:+x[5],tb:+x[9],end:x[6]}));
+    const closed=c.filter(x=>x.end<Date.now());
+    const o=oi.map(x=>({t:x.timestamp,q:+x.sumOpenInterest}));
+    const last=closed.slice(-12),vol=last.reduce((t,x)=>t+x.v,0),oi12=o.slice(-13);
+    S.candles=c;S.closed=closed;S.price=c[c.length-1].c;
+    S.a=analyse(closed);S.liq=liqModel(closed,o);
+    S.flow={oiChg:(oi12[oi12.length-1].q/oi12[0].q-1)*100,
+      pxChg:(last[last.length-1].c/last[0].o-1)*100,
+      buy:last.reduce((t,x)=>t+x.tb,0)/vol};
+    S.oiNow=o[o.length-1].q*S.price;
+    $('status').textContent='live '+new Date().toLocaleTimeString();$('status').className='g';
+    render();
+  }catch(e){fail(e);}
+}
+async function loadBook(){
+  const g=gen;
+  try{
+    const d=await get(`/fapi/v1/depth?symbol=${$('sym').value}&limit=1000`);
+    if(g!==gen)return;
+    const mid=(+d.bids[0][0]+ +d.asks[0][0])/2;
+    const side=l=>l.map(x=>({p:+x[0],s:+x[0]*+x[1]})).filter(x=>Math.abs(x.p/mid-1)<=.005);
+    const b=side(d.bids),a=side(d.asks),sum=l=>l.reduce((t,x)=>t+x.s,0),sb=sum(b),sa=sum(a);
+    const wall=l=>l.slice().sort((x,y)=>y.s-x.s).slice(0,3);
+    S.book={imb:(sb-sa)/(sb+sa||1)};S.price=mid;
+    const row=(x,cls)=>`<div class="${cls}">${fmt(x.p)} &nbsp; ${usd(x.s)}</div>`;
+    $('book').innerHTML=`bids <b class="g">${usd(sb)}</b> / asks <b class="r">${usd(sa)}</b><br>largest walls:`+
+      wall(a).map(x=>row(x,'r')).join('')+wall(b).map(x=>row(x,'g')).join('');
+    if(S.a)render();
+  }catch(e){fail(e);}
+}
+function fail(e){
+  $('status').textContent='data error: '+e.message;$('status').className='r';
+  $('sig').textContent='NO DATA';$('sig').className='r';$('plan').textContent='';S.a=null;
+}
+function render(){
+  const s=signal(S),p=s.plan;
+  $('px').textContent=fmt(S.price);
+  $('sig').textContent=(p?(p.d>0?'LONG':'SHORT'):'WAIT')+'  score '+s.score;
+  $('sig').className=p?(p.d>0?'g':'r'):'y';
+  if(p){
+    const qty=(+$('acct').value*+$('risk').value/100)/p.risk;
+    $('plan').innerHTML=`entry ${fmt(S.price)}<br>stop ${fmt(p.stop)}<br>target ${fmt(p.target)} (${p.rr.toFixed(1)}R)<br>size ${qty.toPrecision(3)} coins = ${usd(qty*S.price)}`;
+  }else $('plan').textContent=s.reason;
+  $('why').innerHTML=s.why.map(w=>`<tr><td>${w.name}</td><td class="${w.v>0?'g':w.v<0?'r':''}">${w.v>0?'+':''}${w.v}</td><td>${w.note}</td></tr>`).join('');
+  $('oi').innerHTML=`open interest ${usd(S.oiNow)}<br>12-bar change ${S.flow.oiChg.toFixed(2)}%`;
+  const t=S.a.trades,w=t.filter(x=>x>0).length,tot=t.reduce((a,b)=>a+b,0);
+  let eq=0,peak=0,dd=0;for(const x of t){eq+=x;peak=Math.max(peak,eq);dd=Math.max(dd,peak-eq);}
+  $('bt').innerHTML=t.length?`${t.length} trades · win ${(w/t.length*100).toFixed(0)}% · total <b class="${tot>0?'g':'r'}">${tot.toFixed(1)}R</b> · avg ${(tot/t.length).toFixed(2)}R · max drawdown ${dd.toFixed(1)}R<br><span class="y">Tests the zone entry only, not the full score. Small sample.</span>`:'no trades';
+  draw(p);
+}
+function draw(plan){
+  const cv=$('c'),r=devicePixelRatio||1,W=cv.clientWidth,H=cv.clientHeight;
+  cv.width=W*r;cv.height=H*r;
+  const x=cv.getContext('2d');x.scale(r,r);
+  const N=Math.min(W<600?90:180,S.candles.length),start=S.candles.length-N,v=S.candles.slice(start);
+  let lo=Math.min(...v.map(b=>b.l)),hi=Math.max(...v.map(b=>b.h));
+  const pad=(hi-lo)*.12;lo-=pad;hi+=pad;
+  const w=(W-64)/N,X=i=>(i-start)*w,Y=p=>H-(p-lo)/(hi-lo)*H;
+  // heatmap
+  const max=Math.max(1,...S.liq.filter(z=>z.p>lo&&z.p<hi).map(z=>z.s));
+  for(const z of S.liq){
+    const end=z.end===null?S.candles.length:z.end;
+    if(z.p<lo||z.p>hi||end<start)continue;
+    x.fillStyle=`rgba(232,184,74,${Math.min(.8,Math.sqrt(z.s/max)*.6)})`;
+    const a=Math.max(0,X(z.i));x.fillRect(a,Y(z.p)-1,X(end)-a,3);
+  }
+  const zone=(o,col)=>{const a=Math.max(0,X(o.i));x.fillStyle=col;x.fillRect(a,Y(o.top),W-64-a,Y(o.bot)-Y(o.top));};
+  S.a.obs.slice(-8).forEach(o=>zone(o,o.d>0?'rgba(34,197,139,.18)':'rgba(240,85,106,.18)'));
+  S.a.fvgs.slice(-8).forEach(o=>zone(o,'rgba(100,140,255,.16)'));
+  v.forEach((b,i)=>{
+    const cx=i*w+w/2;x.strokeStyle=x.fillStyle=b.c>=b.o?'#22c58b':'#f0556a';
+    x.beginPath();x.moveTo(cx,Y(b.h));x.lineTo(cx,Y(b.l));x.stroke();
+    x.fillRect(cx-w*.35,Y(Math.max(b.o,b.c)),w*.7,Math.max(1,Math.abs(Y(b.o)-Y(b.c))));
+  });
+  x.font='10px monospace';
+  for(const e of S.a.events.filter(e=>e.i>=start).slice(-8)){
+    x.strokeStyle=x.fillStyle=e.d>0?'#22c58b':'#f0556a';
+    x.beginPath();x.moveTo(Math.max(0,X(e.from)),Y(e.v));x.lineTo(X(e.i),Y(e.v));x.stroke();
+    x.fillText(e.type,Math.max(0,X(e.from)),Y(e.v)-3);
+  }
+  x.fillStyle='#8a96a3';
+  for(let i=1;i<8;i++){const p=lo+(hi-lo)*i/8;x.fillText(fmt(p),W-60,Y(p));}
+  const line=(p,col,t)=>{x.strokeStyle=x.fillStyle=col;x.setLineDash([4,4]);x.beginPath();x.moveTo(0,Y(p));x.lineTo(W-64,Y(p));x.stroke();x.setLineDash([]);x.fillText(t+' '+fmt(p),W-62,Y(p)+3);};
+  line(S.price,'#fff','');
+  if(plan){line(plan.stop,'#f0556a','SL');line(plan.target,'#22c58b','TP');}
+}
+let seen=[];
+function stream(){
+  if(ws){ws.onclose=null;ws.close();}
+  seen=[];$('liqs').textContent='waiting for events…';
+  const g=gen;
+  ws=new WebSocket(`wss://fstream.binance.com/market/ws/${$('sym').value.toLowerCase()}@forceOrder`);
+  ws.onmessage=m=>{
+    const o=JSON.parse(m.data).o;if(!o||g!==gen)return;
+    seen.unshift(`<div class="${o.S==='SELL'?'r':'g'}">${o.S==='SELL'?'long':'short'} liq ${fmt(+o.ap)} ${usd(+o.ap*+o.q)}</div>`);
+    seen=seen.slice(0,10);$('liqs').innerHTML=seen.join('');
+  };
+  ws.onclose=()=>setTimeout(()=>{if(g===gen)stream();},3000);
+}
+function restart(){
+  gen++;S.a=null;$('status').textContent='loading…';$('status').className='y';
+  $('sig').textContent='WAIT';$('plan').textContent='';
+  load();loadBook();stream();
+}
+if(typeof document!=='undefined'){
+  $('sym').onchange=$('tf').onchange=restart;
+  $('acct').oninput=$('risk').oninput=()=>S.a&&render();
+  restart();
+  setInterval(load,20000);setInterval(loadBook,5000);
+}
+</script></body></html>
